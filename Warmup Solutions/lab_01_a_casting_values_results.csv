@@ -1,2 +1,6 @@
 ﻿decimal_result
 equal
+
+
+float_result
+not equal
