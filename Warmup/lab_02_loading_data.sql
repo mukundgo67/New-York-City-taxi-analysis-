@@ -45,5 +45,5 @@ SYSDATETIME() -- loaded_at
 FROM dbo.stg_mini_trip_raw;
 GO
 
-TRUNCATE TABLE dbo.stg_mini_trip_raw;
+TRUNCATE TABLE dbo.stg_mini_trip_raw; --Truncating the data from the raw table so it can be used again for further inserts
 GO
