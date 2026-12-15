@@ -215,33 +215,56 @@ Columnstore scan: \`Segment reads 1, segment skipped 0\`. For reference from Lab
 \- Partitioning gave little for reads here: E2 at 1,477 is about the same as the unpartitioned seek D at 1,472, since the clustered index on \`pickup\_ts\` was already doing the work. Its payoff is loading or dropping a whole month without touching the rest, and skipping partitions on tables not otherwise sorted by that key.  
 \- Kept \`big\_trip\` for Lab 12\.
 
-**Lab 11: Stored procedures, transactions, TRY/CATCH, and dynamic SQL**
 
-\- A stored procedure is a saved, reusable T-SQL program that accepts parameters. \`usp\_load\_mini\` is the load procedure from Part 1, and \`usp\_count\_rows\` is the row-count procedure from Part 2.
-\- \`usp\_load\_mini(@file\_name)\` loads one file into \`stg\_mini\_trip\` safely. It begins a transaction, deletes the existing rows whose \`source\_file\` matches the input file, loads the file through dynamic SQL, inserts the rows, and records success or failure.
-\- The delete comes before the insert so each rerun replaces the rows for that file instead of appending duplicates. This makes the load idempotent for the same \`source\_file\`.
-\- The load and success audit update are in the same transaction. After the success update, \`COMMIT\` makes the data and the \`success\` audit row permanent together.
-\- \`ROLLBACK\` comes first in \`CATCH\`, before the failure audit update. If the transaction is in a doomed or uncommittable state, writing the audit update before the rollback would fail or would be undone by the rollback.
-\- The failed-load audit update is outside the transaction, so it survives the rollback and records the real failure. \`ERROR\_MESSAGE()\` supplies the text, and \`THROW\` sends the original error back to the caller.
-\- \`SET XACT\_ABORT ON\` makes SQL Server stop the batch and mark the transaction for rollback on a serious run-time error. This prevents the procedure from continuing after a failed part of the load.
-\- \`XACT\_STATE()\` in \`CATCH\` distinguishes a transaction that can still be committed from a doomed or absent transaction. The procedure calls \`ROLLBACK\` when \`XACT\_STATE() \&lt;\> 0\`.
-\- \`load\_audit\` records every attempt and outcome. A load with no audit row is incomplete evidence, and a \`success\` audit row should not exist while the data is missing.
-\- Part 1 tests use a good file, a missing file, and a file containing a bad row. The expected reconciliation for a bad-path test is: the table still has 15 valid rows, the bad load changes nothing, and the audit row ends in \`failed\` with an error message.
-\- Dynamic SQL builds a SQL statement as text. \`usp\_count\_rows\` uses it because a table name cannot be supplied directly as a parameter of a normal \`FROM\` or \`SELECT\` clause.
-\- The procedure builds the statement as \`QUOTENAME(@schema)\` for the schema identifier, \`QUOTENAME(@table)\` for the table identifier, and \`sys.sp\_executesql\` for executing the resulting SQL text.
-\- \`QUOTENAME\` is essential because dynamic SQL executes text. It wraps object names in square brackets and escapes embedded \`]\` characters, so caller text cannot become separate executable SQL statements.
-\- Without \`QUOTENAME\`, passing \`mini\_trip; DROP TABLE dbo.x\` would produce text containing a \`SELECT\` and a separate \`DROP TABLE\` statement. With \`QUOTENAME\`, it becomes a request for one table named \`[mini\_trip; DROP TABLE dbo.x]\`; SQL Server rejects it as an invalid object name without dropping \`dbo.x\`.
-\- Normal execution results:
+### Lab 11: Stored procedures, transactions, TRY/CATCH, and dynamic SQL
 
-| call | result |
-|---|---|
-| \`EXEC dbo.usp\_count\_rows @table = 'mini\_trip'\` | 15 |
-| \`EXEC dbo.usp\_count\_rows @table = 'DimZone'\` | 5 |
-| \`EXEC dbo.usp\_count\_rows @table = 'big\_trip'\` | 1,000,000 |
-| \`EXEC dbo.usp\_count\_rows @table = 'no\_such\_table'\` | Invalid object name error |
+- A stored procedure is a saved, reusable T-SQL program that accepts parameters. `usp_load_mini` is the load procedure from Part 1, and `usp_count_rows` is the row-count procedure from Part 2.
+  
+- `usp_load_mini(@file_name)` loads one file into `stg_mini_trip` safely. It inserts a `started` audit row, begins a transaction, deletes the existing rows whose `source_file` matches the input file, loads the file into the raw table through dynamic SQL, copies the rows into staging, updates the audit row to `success`, and commits.
+  
+- The delete comes before the insert so each rerun replaces the rows for that file instead of appending duplicates. This makes the load idempotent for the same `source_file`. It also gives the transaction real work to do: in a failed run, the rollback restores the deleted rows, so staging stays at 15. Without the transaction, the delete would stand and the failed load would leave staging empty.
 
-\- The injection test created \`dbo.x\`, then passed \`mini\_trip; DROP TABLE dbo.x\` as \`@table\`. It should fail as an invalid object name. The follow-up check returned \`OBJECT\_ID('dbo.x') = 1797581442\`, proving that the table survived and was not dropped.
-\- Dynamic SQL for a file path needs different handling than dynamic SQL for an object name. \`BULK INSERT\` requires a literal file path in a dynamic SQL statement, so the procedure must use proper quote handling for that string. \`QUOTENAME\` is for identifiers, not data values.
-\- The safest general pattern is \`QUOTENAME\` for schema and object names, \`sp\_executesql\` parameters for values, and no direct concatenation of caller-supplied text into executable SQL.
-\- Saved rule for the real case study: the monthly load procedure will use one parameterized transaction for deletion, staging, audit success, audit failure, and row-count reconciliation. Dynamic SQL will be used only where SQL Server requires an identifier or literal that cannot be bound as a normal parameter.
+- The load and the success audit update are in the same transaction, and the update comes before `COMMIT`. The data and the `success` status become permanent together, and nothing is left to fail after the commit and leave the log disagreeing with the data.
+
+- The `started` audit row is inserted outside the transaction, so a record of the attempt exists even when the load fails and rolls back.
+
+- `ROLLBACK` comes first in `CATCH`, before the failure audit update. With `XACT_ABORT ON`, the failed transaction is doomed and can't write, and even if it could, an update made inside the open transaction would be undone by the rollback.
+  
+- The failed-load audit update runs after the rollback, outside any transaction, so it survives and records the real failure. `ERROR_MESSAGE()` supplies the error text, and `THROW;` with no arguments re-raises the original error, so the caller still sees that the load failed.
+  
+- Rule of thumb: a write that records success joins the transaction and commits with the data. A write that records failure runs after the rollback, so it outlives it.
+  
+- `SET XACT_ABORT ON` makes any run-time error doom the open transaction instead of leaving it half-open. Inside a TRY block, control jumps to CATCH with the transaction uncommittable, which is why CATCH must roll back before it writes anything.
+  
+- `XACT_STATE()` returns 1 when a transaction is open and can still commit, -1 when it is open but doomed (it can only be rolled back), and 0 when there is no transaction. `CATCH` runs `ROLLBACK` when `XACT_STATE() <> 0`, which covers both open cases.
+  
+- `load_audit` records every attempt and outcome. A load with no audit row is incomplete evidence, and a `success` audit row should not exist while the data is missing.
+  
+- Lab 2's idempotent load and audit table were completed here. The Lab 2 script had only the staging inserts. I also truncated `stg_mini_trip` before the first run, because the Lab 2 rows had `source_file = 'mini_trip.csv'` and the procedure's delete matches on the full path.
+  
+- Part 1 tests use a good file, a missing file, and a file containing a bad row. A rerun of the good file stayed at 15 rows. For both failed loads, the table kept its 15 valid rows, the bad load changed nothing, and the audit row ended in `failed` with an error message.
+  
+- [If you ran the optional experiment with the transaction removed: record what the staging count dropped to.]
+  
+- Dynamic SQL builds a SQL statement as text. `usp_count_rows` uses it because a table name cannot be supplied directly as a parameter of a normal `FROM` or `SELECT` clause.
+  
+- The procedure builds the statement using `QUOTENAME(@schema)` for the schema identifier and `QUOTENAME(@table)` for the table identifier, then executes the resulting text with `sys.sp_executesql`.
+  
+- `QUOTENAME` is essential because dynamic SQL executes text. It wraps object names in square brackets and escapes embedded `]` characters, preventing caller-supplied text from becoming separate executable SQL statements.
+  
+- Without `QUOTENAME`, passing `mini_trip; DROP TABLE dbo.x` would produce text containing a `SELECT` and a separate `DROP TABLE` statement. With `QUOTENAME`, the entire input becomes a request for one table named `[mini_trip; DROP TABLE dbo.x]`. SQL Server rejects it as an invalid object name without dropping `dbo.x`.
+- Normal execution results:
+  - `EXEC dbo.usp_count_rows @table = 'mini_trip'` returned 15 rows.
+  - `EXEC dbo.usp_count_rows @table = 'DimZone'` returned 5 rows.
+  - `EXEC dbo.usp_count_rows @table = 'big_trip'` returned 1,000,000 rows.
+  - `EXEC dbo.usp_count_rows @table = 'no_such_table'` returned an invalid object name error.
+
+    
+- The injection test created `dbo.x`, then passed `mini_trip; DROP TABLE dbo.x` as `@table`. It failed as an invalid object name. The follow-up check returned `OBJECT_ID('dbo.x') = 1797581442`, proving that the table survived and was not dropped.
+  
+- A file path is a string literal, so the path in `BULK INSERT` is built by doubling any single quote inside it with `REPLACE(@file_name, '''', '''''')`. `QUOTENAME` is the tool for object names (and is limited to 128 characters), and `BULK INSERT` can't take its path as a bound parameter.
+  
+- The safest general pattern is to use `QUOTENAME` for schemas and object names, `sp_executesql` parameters for values, and never directly concatenate caller-supplied text into executable SQL.
+  
+- Saved rule for the real case study: the monthly load procedure uses one parameterized transaction for the delete, the staging insert, the row-count reconciliation and the success audit update. The `started` audit insert and the failure audit update stay outside the transaction, so they survive a rollback. Dynamic SQL is used only where SQL Server requires an identifier or literal that can't be bound as a normal parameter.
 
