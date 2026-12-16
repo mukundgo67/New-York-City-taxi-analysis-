@@ -268,3 +268,63 @@ Columnstore scan: \`Segment reads 1, segment skipped 0\`. For reference from Lab
   
 - Saved rule for the real case study: the monthly load procedure uses one parameterized transaction for the delete, the staging insert, the row-count reconciliation and the success audit update. The `started` audit insert and the failure audit update stay outside the transaction, so they survive a rollback. Dynamic SQL is used only where SQL Server requires an identifier or literal that can't be bound as a normal parameter.
 
+- ### Lab 12: Views, indexed views, and summary tables
+
+- A view is a saved query and stores no data, so every use recomputes the result from the base table. An indexed view stores its result physically and SQL Server keeps it current automatically, at a cost on every insert or update to the base table. A summary table does the same job, but I refresh it myself and it is only as fresh as the last refresh.
+- All three hold daily trips and total fare per pickup zone, built on `big_trip` (1,000,000 rows). Q1 is the total fare per zone for the whole year, and Q2 is the total fare per zone for March.
+- Plain view: Q1 read 3,082 pages (nonclustered index scan on the covering index, scan count 9), and Q2 read 1,567 (clustered index seek on `pickup_ts`). Both aggregate from the raw trips every time.
+- The indexed view needs `WITH SCHEMABINDING`, `COUNT_BIG(*)` in place of `COUNT(*)`, and a unique clustered index on the grouping columns (`trip_date`, `pu_zone`). `SUM(fare)` is allowed because `fare` is `NOT NULL`. I query it with `WITH (NOEXPAND)` so the optimizer reads the stored result.
+
+| | plain view | indexed view | summary table |
+|---|---|---|---|
+| Q1 reads (year) | 3,082 | 485 | 439 |
+| Q2 reads (March) | 1,567 | 45 | 41 |
+| inserting 1,000 rows into `big_trip` (rolled back) | 21,625 / 19,391 / 18,100 on `big_trip` | about 8,900 on the view per run (8,937 / 8,946 / 8,910) plus 12,486 and 11,941 on `big_trip` for runs 2 and 3; totals 21,432 and 20,851; run 1 `big_trip` reads not recorded | none until refreshed |
+| freshness | always current | always current | as of the last refresh |
+| who maintains it | nobody | SQL Server | me |
+
+- The indexed view made Q1 about 6 times cheaper and Q2 about 35 times cheaper. The reason is the data size: the plain view aggregates about a million raw rows each time, while the stored result has about 95,000 rows (one per date and zone), and Q2 seeks to March's roughly 8,000. Q2 gains more because its plain-view plan already seeked, so most of its cost was reading and aggregating raw rows.
+- The cost is on writes: about 8,900 extra reads for 1,000 inserted rows, roughly 9 per row, to find the right group in the view and update its count and total. The totals for the insert test are approximate, because the baseline and later runs may not have started from the same index state.
+- The summary table reads about 10% fewer pages than the indexed view (439 against 485, 41 against 45) for the same rows. Likely cause: `COUNT_BIG(*)` makes the view's `trips` column 8 bytes, while the table's `COUNT(*)` is a 4-byte int, which over about 95,000 rows is about 46 pages. This is an inference from the column sizes.
+- Trade-off in one line: the indexed view buys much cheaper reads and always-current results with slower writes, and the summary table gets the same read speed with no write cost but stale data between refreshes.
+- Measurement lessons:
+  - The table name in the Messages line shows what was actually read. My first Q1 and Q2 runs "against" the indexed view and the summary table named `big_trip`, so they weren't measuring those objects. I checked the name each time after that.
+  - Rolled-back inserts undo the rows but not the page splits. They left `big_trip` spread over more half-empty pages, and the same queries rose from 3,113 and 1,566 reads to 5,079 and 1,818 until `ALTER INDEX ALL ON dbo.big_trip REBUILD` brought them back to 3,082 and 1,567. After insert tests, I rebuild before taking read measurements.
+  - Every `SQL Server Execution Times` block read 0 ms, so I compared logical reads, which are the reliable measure.
+- Not measured: the summary table's refresh cost (a full rebuild with `TRUNCATE` and re-insert, or an incremental delete-then-insert for one month in a transaction, the same pattern as `usp_load_mini`).
+
+- **All statistics from the executed queries** (`page server reads` and `lob logical reads` were 0 everywhere; every `SQL Server Execution Times` block read 0 ms, so compile time is the only time recorded)
+
+Read queries. Q1 is the total fare per zone for the year and Q2 is the total fare per zone for March.
+
+| run | what I ran | table named in Messages | scan count | logical reads | physical reads | read-ahead reads | compile (elapsed) | operator |
+|---|---|---|---|---|---|---|---|---|
+| 1 | Q1, plain view (first baseline) | `big_trip` | 9 | 3,113 | 0 | 0 | 7 ms | nonclustered index scan |
+| 2 | Q2, plain view (first baseline) | `big_trip` | 1 | 1,566 | 3 | 1,563 | 10 ms | clustered index seek |
+| 3 | Q1, plain view, after the insert tests | `big_trip` | 9 | 5,079 | 0 | 0 | 11 ms | nonclustered index scan |
+| 4 | Q2, plain view, after the insert tests | `big_trip` | 1 | 1,818 | 0 | 0 | 8 ms | clustered index seek |
+| 5 | Q1, meant for the summary table, but it read `big_trip` | `big_trip` | 9 | 5,399 | 0 | 0 | 6 ms | nonclustered index scan |
+| 6 | Q2, meant for the summary table, but it read `big_trip` | `big_trip` | 1 | 1,894 | 0 | 0 | 7 ms | clustered index seek |
+| 7 | Q1, plain view, after `REBUILD` | `big_trip` | 9 | 3,082 | 0 | 0 | 7 ms | nonclustered index scan |
+| 8 | Q2, plain view, after `REBUILD` | `big_trip` | 1 | 1,567 | 0 | 0 | 8 ms | clustered index seek |
+| 9 | Q1, indexed view (`NOEXPAND`) | `vw_daily_zone_trips_ix` | 1 | 485 | 0 | 0 | 3 ms | not recorded |
+| 10 | Q2, indexed view (`NOEXPAND`) | `vw_daily_zone_trips_ix` | 1 | 45 | 0 | 0 | 0 ms | not recorded |
+| 11 | Q1, summary table | `summary_daily_zone` | 1 | 439 | 0 | 0 | 102 ms (first run) | not recorded |
+| 12 | Q2, summary table | `summary_daily_zone` | 1 | 41 | 0 | 0 | 4 ms | not recorded |
+
+Runs 3 to 6 are inflated by page splits left behind by the rolled-back inserts (runs 5 and 6 also read `big_trip`, not the summary table), and `REBUILD` brought them back down (runs 7 and 8). Runs 9 to 12 are the valid comparison with runs 7 and 8.
+
+Insert tests: 1,000 rows into `big_trip`, rolled back. All runs had scan count 0.
+
+| run | state | `big_trip` reads | `vw_daily_zone_trips_ix` reads | total | physical reads | read-ahead reads | compile (elapsed) |
+|---|---|---|---|---|---|---|---|
+| baseline 1 | no indexed view | 21,625 | none | 21,625 | 1,685 | 872 | 12 ms |
+| baseline 2 | no indexed view | 19,391 | none | 19,391 | 1,400 | 710 | 10 ms |
+| baseline 3 | no indexed view | 18,100 | none | 18,100 | 1,161 | 588 | 11 ms |
+| view, first run (before rebuild) | with indexed view | not recorded | 8,955 | incomplete | 0 | 0 | 129 ms (first compile) |
+| view, attempt 1 (after rebuild) | with indexed view | not recorded | 8,937 | incomplete | 0 | 0 | 18 ms |
+| view, attempt 2 | with indexed view | 12,486 | 8,946 | 21,432 | 0 | 0 | 13 ms |
+| view, attempt 3 | with indexed view | 11,941 | 8,910 | 20,851 | 0 | 0 | 15 ms |
+
+The view's reads are the stable number, about 8,900 per 1,000 inserted rows. The `big_trip` figures are lower with the view than in the baseline, which I can't fully explain, because the baseline came before the first rebuild. So the totals are approximate.
+
