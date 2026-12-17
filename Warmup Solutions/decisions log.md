@@ -328,3 +328,33 @@ Insert tests: 1,000 rows into `big_trip`, rolled back. All runs had scan count 0
 
 The view's reads are the stable number, about 8,900 per 1,000 inserted rows. The `big_trip` figures are lower with the view than in the baseline, which I can't fully explain, because the baseline came before the first rebuild. So the totals are approximate.
 
+### Lab 13: Parquet and Python
+
+- Parquet stores data by column, compressed, with the schema and row counts in the file's footer. pyarrow can read the footer without loading any data, and pandas loads data into memory as a DataFrame. For a few million rows, I read only the columns I need with `columns=[...]`.
+  
+- Read `yellow_tripdata_2024-01.parquet` with `pq.ParquetFile`: 2,964,624 rows in 3 row groups, read instantly from the footer. The footer holds the row count, so no data had to be loaded to get it.
+  
+- Schema findings that matter for loading into SQL Server:
+  - Money columns (`fare_amount`, `tip_amount`, `extra`, `mta_tax`, `tolls_amount`, `improvement_surcharge`, `total_amount`, `congestion_surcharge`, `Airport_fee`) are `double`. I'll cast them to `decimal(8,2)` on load (Lab 1), and check that no value has more than two decimal places.
+  - Zone IDs (`PULocationID`, `DOLocationID`) are `int32`, so `int` is the right SQL type (Lab 3), not `tinyint`.
+  - Timestamps are `timestamp[us]` (microsecond precision). `datetime2(0)` keeps whole seconds only, so I need to confirm nothing important is lost.
+  - `passenger_count`, `RatecodeID` and `payment_type` are `int64`, far wider than their values, so the SQL types can be much smaller.
+ 
+  - Column-name capitalization is inconsistent (`VendorID`, `RatecodeID`, `PULocationID`, `Airport_fee`), so I check each file's schema instead of assuming the same names.
+ 
+  - There is no `cbd_congestion_fee` column in January 2024. It appears from 2025 data onward, so I can't stack all the years into one table without handling the schema change.
+    
+- Profile of five columns (pickup and dropoff times, both zone IDs, `fare_amount`): no nulls in any of them. That doesn't make them clean:
+  - Pickup range: 2002-12-31 22:59:39 to 2024-02-01 00:01:15, in a file that should hold only January 2024. A pickup from 2002 and one in February both sit in this file, so a file's name can't be trusted for a trip's month.
+  - `fare_amount`: mean 18.18, median 12.80, Q1 8.60, Q3 20.50, min -899.00, max 5,000.00. The mean is well above the median because large values pull it up, the pattern from Lab 8.
+  - A negative fare can't be a real price. I don't know why it's there, and I shouldn't assume it's a refund or adjustment without checking the dictionary.
+  - Applying the Lab 8 fence to these quartiles gives about 38.35. At 3 million rows, that would flag a lot of long legitimate trips, such as airport rides, so a fence like that can mark rows but shouldn't delete them automatically.
+- Counts of the problems: [pickups outside January: 18 ; fares <= 0: 38341; fares > 200: 1070; dropoff before pickup: 56].
+- Rules this gives Phase 2: pickup must fall within the file's month, fare must be positive, dropoff must be after pickup. [Decision: for extreme fares (the 5,000 fare and similar), do I flag or exclude, and why. An extreme fare isn't necessarily invalid, so my choice is flag them.
+  ]
+- Parquet vs CSV, 100,000 rows of the five loaded columns: [CSV 5331609 bytes, Parquet 1507331 bytes, CSV is 3.5 times bigger]. Parquet is smaller because values are stored as compact typed numbers instead of text (a timestamp is about 19 characters in a CSV), and each column is compressed on its own, so columns with repeated values compress very well. It's the same idea as the columnstore in Lab 10.
+- Optional experiments (timing the footer count against loading a column, and comparing all 19 columns) were skipped.
+- The Parquet file stays out of Git: `*.parquet` and the sample files are in `.gitignore`, and the repo holds scripts, not data. The real project will hold a download script and a manifest.
+- Mistakes to remember:
+  - A `.py` file can only hold Python. Commands such as `pip install` and `python script.py` go in the terminal.
+  - A Windows path in a normal Python string breaks on `\U` and similar escapes. Use a raw string, `r"C:\Users\..."`, or forward slashes.
