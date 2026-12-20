@@ -353,6 +353,36 @@ The view's reads are the stable number, about 8,900 per 1,000 inserted rows. The
 - Rules this gives Phase 2: pickup must fall within the file's month, fare must be positive, dropoff must be after pickup. [Decision: for extreme fares (the 5,000 fare and similar), do I flag or exclude, and why. An extreme fare isn't necessarily invalid, so my choice is flag them.
   ]
 - Parquet vs CSV, 100,000 rows of the five loaded columns: [CSV 5331609 bytes, Parquet 1507331 bytes, CSV is 3.5 times bigger]. Parquet is smaller because values are stored as compact typed numbers instead of text (a timestamp is about 19 characters in a CSV), and each column is compressed on its own, so columns with repeated values compress very well. It's the same idea as the columnstore in Lab 10.
+
+- ### Lab 14: Power BI on the mini star schema
+
+- Connected Power BI Desktop to `WarmupDb` in Import mode and loaded `FactTrip`, `DimZone` and `DimDate`. Import copies the data into the model, so it's fast but needs a refresh. DirectQuery would query SQL Server live each time. Import suits 15 rows. [For the real project, decide by data size and refresh needs.]
+
+- 
+- Relationships: `FactTrip[date_key]` to `DimDate[date_key]` matched by column name. The zone relationships had to be drawn by hand, because `pickup_zone_key` and `dropoff_zone_key` don't share a name with `DimZone[zone_key]`. [Confirm that the date relationship was detected automatically.] Each runs one-to-many from the dimension to the fact, with the cross-filter direction Single, so a dimension filters the fact and never the other way.
+
+- Power BI allows only one active relationship between two tables. Pickup zone is the active one and dropoff zone is inactive (a dashed line). This is the role-playing dimension from Lab 4: in SQL, I joined `DimZone` twice under two aliases, while here one `DimZone` table has two relationships and a rule for which applies.
+
+- Measures live in `FactTrip`, because they count and add up facts. Where a measure lives only changes where I find it in the Data pane, since each formula names its columns in full.
+  - `Trips = COUNTROWS(FactTrip)`
+  - `Total Fare = SUM(FactTrip[fare])`
+  - `Tip % = DIVIDE(SUM(FactTrip[tip]), SUM(FactTrip[fare]))`, formatted as a percentage. It's the ratio of sums, the version from Lab 4, so the unfiltered result is 14.25%. `DIVIDE` returns blank instead of an error when the denominator is zero.
+    
+- Filter context is whatever filters apply when a measure is evaluated: the rows and columns of a visual, slicers, and clicks. The same measure gives a different answer in each cell because each cell carries different filters. Clicking a zone in the matrix changed the card for that reason.
+
+- The matrix has zones on the rows and no date column. With dates on the columns and two measures in Values, each date got two columns, which was too wide to read. Days with no trips were also hidden, because a measure with no rows returns blank.
+
+- Results with the pickup relationship active (zone, trips, total fare, tip %): Midtown 5 / 74.45 / 16.39%, Downtown 4 / 87.30 / 12.60%, Astoria 3 / 108.20 / 20.33%, Williamsburg 3 / 89.45 / 6.71%, total 15 / 359.40 / 14.25%.
+
+- The zone figures change with the active relationship, because a zone filter reaches `FactTrip` only through the active relationship's column. With dropoff active, the same zone selects trips that ended there. Midtown goes from 5 trips and 16.39% to 3 trips and 12.29%. The unfiltered total (14.25%) and the grand totals (15 trips, 359.40) don't change, because every trip has both a pickup and a dropoff zone. I checked the dropoff values by hand from the raw trips: 3 / 5 / 5 / 2 trips and 12.29% / 17.86% / 10.24% / 17.08% for zones 1 to 4.
+
+- A zone figure only means something with the word "pickup" or "dropoff" attached. The model has one default, pickup, and the dropoff view is a named measure.
+
+- `Dropoff Trips = CALCULATE([Trips], USERELATIONSHIP(FactTrip[dropoff_zone_key], DimZone[zone_key]))` switches the inactive relationship on for that one calculation. [Result: 3, 5, 5, 2 for zones 1 to 4, totalling 15, next to the pickup trips(Trips) of 5, 4, 3, 3.] A date shown beside it still means the pickup date, because that's the only date relationship.
+
+- 
+- Saved as `Warmup/warmup_star_schema.pbix`. It holds only 15 rows, so committing it is fine. In the real project, I'll check a `.pbix` file's size before committing it.
+
 - Optional experiments (timing the footer count against loading a column, and comparing all 19 columns) were skipped.
 - The Parquet file stays out of Git: `*.parquet` and the sample files are in `.gitignore`, and the repo holds scripts, not data. The real project will hold a download script and a manifest.
 - Mistakes to remember:
