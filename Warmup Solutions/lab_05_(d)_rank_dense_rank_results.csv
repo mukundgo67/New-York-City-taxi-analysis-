@@ -1,0 +1,17 @@
+﻿trip_id,zone_name,fare,rank_over_zone,dense_rank_over_zone,row_num_over_zone
+13,Astoria,45.00,1,1,1
+16,Astoria,45.00,1,1,2
+8,Astoria,38.20,3,2,3
+4,Astoria,25.00,4,3,4
+11,Downtown,24.60,1,1,1
+2,Downtown,22.00,2,2,2
+14,Downtown,21.30,3,3,3
+6,Downtown,19.40,4,4,4
+3,Midtown,17.25,1,1,1
+10,Midtown,16.00,2,2,2
+1,Midtown,14.50,3,3,3
+7,Midtown,13.80,4,4,4
+12,Midtown,12.90,5,5,5
+5,Williamsburg,31.75,1,1,1
+15,Williamsburg,29.80,2,2,2
+9,Williamsburg,27.90,3,3,3
