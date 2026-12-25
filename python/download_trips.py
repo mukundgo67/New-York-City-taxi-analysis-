@@ -5,7 +5,6 @@ from pathlib import Path
 import pyarrow.parquet as pq
 import requests
 
-# ---------------- SETTINGS: the only part you might edit ----------------
 BASE_URL = "https://d37ci6vzurychx.cloudfront.net/trip-data"
 DATA_DIR = Path(r"D:\taxi_data\raw")
 TAXI_TYPES = ["yellow", "green"]
@@ -16,7 +15,6 @@ HEADERS = {
     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
     "Referer": "https://www.nyc.gov/site/tlc/about/tlc-trip-record-data.page",
 }
-# -------------------------------------------------------------------------
 
 MANIFEST = Path(__file__).parent.parent / "docs" / "manifest.csv"
 
