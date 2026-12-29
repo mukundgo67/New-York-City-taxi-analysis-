@@ -59,3 +59,16 @@ load_batch_id  int,
 loaded_at datetime2(3),
 INDEX cci_stg_green CLUSTERED COLUMNSTORE
 )
+
+CREATE TABLE dbo.load_audit (
+audit_id int IDENTITY(1,1) NOT NULL PRIMARY KEY,
+load_batch_id int NOT NULL,
+file_name varchar(260) NOT NULL,
+target_table varchar(128) NOT NULL,
+load_start_time datetime2(3) NOT NULL,
+load_end_time datetime2(3) NULL,
+load_state varchar(10) NOT NULL
+CHECK (load_state IN ('running', 'success', 'failed')),
+rows_expected int NULL,
+rows_loaded int NULL,
+error_message nvarchar(max) NULL
